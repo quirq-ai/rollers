@@ -49,10 +49,17 @@ jobs:
           git init -q .qq/infra-config
           git -C .qq/infra-config fetch -q --depth 1 https://github.com/quirq-ai/infra-config "$(cat infra-config.commit)"
           git -C .qq/infra-config checkout -q FETCH_HEAD
-          if ! repos=$(qqroll repos --roller qq-pins --infra-config .qq/infra-config); then
+          # Exit 3: no qq-pins roller configured yet, so nothing to roll. Any other failure (a
+          # checkout or config that cannot be read) is an error, never a quiet "nothing to roll".
+          rc=0
+          repos=$(qqroll repos --roller qq-pins --infra-config .qq/infra-config) || rc=$?
+          if [ "$rc" -eq 3 ]; then
             echo "::warning::rollers.toml at the pinned infra-config has no qq-pins roller yet; nothing to roll"
             echo "repos=" >> "$GITHUB_OUTPUT"
             exit 0
+          elif [ "$rc" -ne 0 ]; then
+            echo "::error::qqroll repos failed (exit $rc); the infra-config checkout or its config is broken"
+            exit "$rc"
           fi
           # An empty or odd list would scope the bot token to every repo the App can reach, so check it.
           [[ "$repos" =~ ^[a-z0-9][a-z0-9._-]*(,[a-z0-9][a-z0-9._-]*)*$ ]] || { echo "::error::bad repos list from qqroll repos"; exit 1; }

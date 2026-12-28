@@ -6,6 +6,7 @@ GITHUB_TOKEN trigger no workflows, so they would never be gated.
 from __future__ import annotations
 
 import base64
+import datetime
 import hashlib
 import json
 import os
@@ -111,6 +112,27 @@ class Backend:
         status = self._call("GET", f"{r}/compare/{urllib.parse.quote(old)}...{urllib.parse.quote(new)}"
                                    "?per_page=1")[1].get("status")
         return status in ("ahead", "identical")
+
+    def commit_ready(self, owner: str, name: str, sha: str, min_age_hours: int) -> str | None:
+        """None when `sha` may be rolled into pins: committed at least `min_age_hours` ago, with
+        check runs on it, every one completed and passed (success, neutral or skipped). Otherwise
+        why it waits. Read-only; a public repo needs no token."""
+        r = f"/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(name)}"
+        q = urllib.parse.quote(sha)
+        date = self._call("GET", f"{r}/commits/{q}")[1]["commit"]["committer"]["date"]
+        when = datetime.datetime.fromisoformat(date.replace("Z", "+00:00"))
+        age = datetime.datetime.now(datetime.timezone.utc) - when
+        if age < datetime.timedelta(hours=min_age_hours):
+            return f"committed {age.total_seconds() / 3600:.0f}h ago, under {min_age_hours}h"
+        runs = self._call("GET", f"{r}/commits/{q}/check-runs?per_page=100")[1]
+        listed = runs.get("check_runs", [])
+        if not listed:
+            return "no check runs on it"
+        if runs.get("total_count", 0) > len(listed):
+            return f"{runs['total_count']} check runs, more than one page; a person must look"
+        bad = sorted({c["name"] for c in listed
+                      if c.get("status") != "completed" or c.get("conclusion") not in ("success", "neutral", "skipped")})
+        return f"checks not passed: {', '.join(bad)}" if bad else None
 
     def read_file(self, repo: str, path: str, ref: str) -> str | None:
         """The file's text at `ref` (a branch or commit), or None if the repo has no such file."""

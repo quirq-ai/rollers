@@ -121,7 +121,15 @@ class FakeBackend:
     def descends(self, owner, repo, old, new):
         return True
 
+    def commit_ready(self, owner, repo, sha, min_age_hours):
+        return self.waiting
+
+    waiting = None
+    reject = ()  # repos whose roll PR write is refused
+
     def open_roll(self, repo, **kw):
+        if repo in self.reject:
+            raise BackendError(f"PATCH /repos/quirq-ai/{repo}/git/refs: HTTP 403 Resource not accessible")
         self.opened.append((repo, kw))
         return f"https://github.com/quirq-ai/{repo}/pull/1", []
 
@@ -131,8 +139,8 @@ ROLLERS = [{"name": "qq-pins", "tool": "quirq-rollers", "repos": ["recipes"], "c
 
 def fake_checkout(tmp_path):
     def checkout(slug, commit, dest):
-        assert slug == "quirq-ai/recipes" and commit.startswith("base")
-        return git_repo(dest, {".github/workflows/p.yml": LINE})
+        assert slug.startswith("quirq-ai/") and commit.startswith("base")
+        return git_repo(dest, {"config/p.yml": LINE})
     return checkout
 
 
@@ -150,8 +158,8 @@ def test_rotation_opens_one_pr_with_every_file_and_its_mode(tmp_path):
                                      checkout=fake_checkout(tmp_path))
     (repo, kw), = backend.opened
     assert repo == "recipes" and kw["branch"] == pins.BRANCH and kw["base_sha"].startswith("base")
-    assert kw["files"] == {".github/workflows/p.yml": LINE.replace(A, B), "run.sh": f"# {B}  # qq-roll: quirq-ai/sync@main\n"}
-    assert kw["modes"] == {".github/workflows/p.yml": "100644", "run.sh": "100755"}
+    assert kw["files"] == {"config/p.yml": LINE.replace(A, B), "run.sh": f"# {B}  # qq-roll: quirq-ai/sync@main\n"}
+    assert kw["modes"] == {"config/p.yml": "100644", "run.sh": "100755"}
     assert "quirq-ai/sync@main" in kw["title"] and f"`{A}` | `{B}`" in kw["body"]
     assert prs == ["https://github.com/quirq-ai/recipes/pull/1"] and not failed
 
@@ -169,6 +177,7 @@ def test_cli_pins_checks_then_writes(tmp_path, monkeypatch, capsys):
     from qqroll.backends import github
     monkeypatch.setattr(github.Backend, "branch_head", lambda self, o, r, b: B)
     monkeypatch.setattr(github.Backend, "descends", lambda self, o, r, old, new: True)
+    monkeypatch.setattr(github.Backend, "commit_ready", lambda self, o, r, c, hours: None)
     assert main(["pins", "--repo", str(repo)]) == 1
     assert "stale p.yml:1" in capsys.readouterr().out and (repo / "p.yml").read_text() == LINE
     assert main(["pins", "--repo", str(repo), "--write"]) == 0
@@ -180,3 +189,158 @@ def test_pins_rotation_apply_needs_the_bot_token(monkeypatch, capsys):
     monkeypatch.delenv("QQ_ROLLER_TOKEN", raising=False)
     assert main(["pins-rotation", "--infra-config", ".", "--apply"]) == 1
     assert "needs QQ_ROLLER_TOKEN" in capsys.readouterr().err
+
+
+# --- audit round 1 (rollers #20): isolation, hand-only paths, readiness, line errors, bytes ---------
+
+def test_a_rejected_write_never_stops_the_other_repos(tmp_path):
+    backend = FakeBackend()
+    backend.reject = ("gate",)
+    rollers = [{"name": "qq-pins", "tool": "quirq-rollers", "repos": ["gate", "recipes"], "cadence": "weekly"}]
+    lines, warnings, prs, failed = pins.run(backend, rollers, workdir=tmp_path, rollers_commit="r", apply=True,
+                                            checkout=fake_checkout(tmp_path))
+    assert [repo for repo, _ in backend.opened] == ["recipes"]
+    assert prs == ["https://github.com/quirq-ai/recipes/pull/1"] and failed
+    assert any(w.startswith("gate: roll PR not opened: PATCH") for w in warnings)
+    assert "recipes: roll PR https://github.com/quirq-ai/recipes/pull/1" in lines  # earlier output kept
+
+
+def test_workflow_pins_are_held_not_rolled():
+    files = {".github/workflows/p.yml": LINE, "config/p.yml": LINE}
+    r = pins.plan(files, heads({("quirq-ai", "sync", "main"): B}), forward({(A, B)}), owners=("quirq-ai",))
+    assert list(r.files) == ["config/p.yml"] and not r.skipped
+    assert r.held and "workflows permission" in r.held[0] and r.held[0].startswith(".github/workflows/p.yml:1")
+
+
+def test_rotation_reports_held_pins_without_failing(tmp_path):
+    def checkout(slug, commit, dest):
+        return git_repo(dest, {".github/workflows/p.yml": LINE})
+    lines, warnings, _, failed = pins.run(FakeBackend(), ROLLERS, workdir=tmp_path, rollers_commit="r",
+                                          apply=True, checkout=checkout)
+    assert not failed and any("workflows permission" in w for w in warnings)
+
+
+@pytest.mark.parametrize("files", [
+    {"infra/repo.toml": f'commit = "{A}"  # qq-roll: quirq-ai/sync@main\n'},
+    {"x.toml": f'qq = "{A}"  # qq-roll: quirq-ai/qq@main\n'},
+])
+def test_qq_and_the_manifest_move_by_hand_only(files):
+    r = pins.plan(files, heads({("quirq-ai", "sync", "main"): B, ("quirq-ai", "qq", "main"): B}),
+                  forward({(A, B)}), owners=("quirq-ai",))
+    assert not r.changes and len(r.skipped) == 1 and "moves by hand only" in r.skipped[0]
+
+
+def test_a_head_that_is_not_ready_waits():
+    calls = []
+
+    def ready(owner, repo, sha):
+        calls.append((owner, repo, sha))
+        return "committed 3h ago, under 24h"
+    r = pins.plan({"a.yml": LINE * 2}, heads({("quirq-ai", "sync", "main"): B}), forward({(A, B)}),
+                  owners=("quirq-ai",), ready=ready)
+    assert not r.changes and not r.skipped and len(r.waiting) == 2 and "not ready" in r.waiting[0]
+    assert calls == [("quirq-ai", "sync", B)]  # asked once per head
+
+
+def test_a_current_pin_needs_no_readiness():
+    r = pins.plan({"a.yml": LINE}, heads({("quirq-ai", "sync", "main"): A}), forward(set()),
+                  owners=("quirq-ai",), ready=lambda *a: pytest.fail("not asked for a current pin"))
+    assert len(r.current) == 1
+
+
+def test_an_upstream_backend_error_skips_only_its_pins():
+    def head(owner, repo, branch):
+        if repo == "gone":
+            raise BackendError("HTTP 404")
+        return B
+    files = {"a.yml": LINE + f"r: {A}  # qq-roll: quirq-ai/gone@main\n"}
+    r = pins.plan(files, head, forward({(A, B)}), owners=("quirq-ai",))
+    assert len(r.changes) == 1 and r.skipped == ["a.yml:2: HTTP 404"]
+
+
+def test_a_bad_marked_line_does_not_hide_the_good_pins():
+    files = {"a.yml": LINE + "x: 1  # qq-roll: quirq-ai/sync@main\n" + LINE}
+    r = pins.plan(files, heads({("quirq-ai", "sync", "main"): B}), forward({(A, B)}), owners=("quirq-ai",))
+    assert [c.pin.line for c in r.changes] == [1, 3] and len(r.skipped) == 1 and "a.yml:2" in r.skipped[0]
+
+
+def test_tracked_files_keep_crlf_and_skip_symlinks_and_examples(tmp_path):
+    repo = git_repo(tmp_path, {})
+    (tmp_path / "w.yml").write_bytes(LINE.replace("\n", "\r\n").encode() * 2)
+    (tmp_path / "link.yml").symlink_to(tmp_path / "w.yml")
+    for rel in ("README.md", "docs/guide.md", "tests/fixture.yml", "test_x.py"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(LINE)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    found = pins.tracked_files(repo)
+    assert sorted(found) == ["run.sh", "untracked.yml", "w.yml"]
+    assert found["w.yml"] == LINE.replace("\n", "\r\n") * 2
+    r = pins.plan({"w.yml": found["w.yml"]}, heads({("quirq-ai", "sync", "main"): B}), forward({(A, B)}),
+                  owners=("quirq-ai",))
+    assert r.files["w.yml"][1] == LINE.replace(A, B).replace("\n", "\r\n") * 2
+
+
+def test_a_skipped_pin_fails_the_rotation(tmp_path):
+    def checkout(slug, commit, dest):
+        return git_repo(dest, {"p.yml": f"r: {A}  # qq-roll: someone/else@main\n"})
+    _, warnings, _, failed = pins.run(FakeBackend(), ROLLERS, workdir=tmp_path, rollers_commit="r",
+                                      apply=False, checkout=checkout)
+    assert failed and any("outside the owners" in w for w in warnings)
+
+
+def test_checkout_never_hands_git_a_token(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setenv("GH_TOKEN", "secret")
+    monkeypatch.setenv("QQ_ROLLER_TOKEN", "secret")
+    monkeypatch.setattr(pins.subprocess, "run", lambda argv, **kw: seen.append((argv, kw["env"])))
+    pins.checkout("quirq-ai/sync", A, tmp_path / "c")
+    assert len(seen) == 3
+    for argv, env in seen:
+        assert argv[:3] == ["git", "-c", "credential.helper="]
+        assert not [k for k in env if k.endswith("_TOKEN")] and env["GIT_TERMINAL_PROMPT"] == "0"
+
+
+def backend_with(responses):
+    from qqroll.backends import github
+    b = github.Backend(token=None)
+    b._call = lambda method, path, *a, **kw: (200, responses(path))
+    return b
+
+
+@pytest.mark.parametrize("status, want", [("ahead", True), ("identical", True), ("behind", False),
+                                          ("diverged", False)])
+def test_descends_only_forward(status, want):
+    assert backend_with(lambda path: {"status": status}).descends("quirq-ai", "sync", A, B) is want
+
+
+def commit_api(date, runs, total=None):
+    def respond(path):
+        if "/check-runs" in path:
+            return {"total_count": len(runs) if total is None else total, "check_runs": runs}
+        return {"commit": {"committer": {"date": date}}}
+    return respond
+
+
+OLD = "2020-01-01T00:00:00Z"
+
+
+@pytest.mark.parametrize("date, runs, total, want", [
+    (OLD, [{"name": "ci", "status": "completed", "conclusion": "success"},
+           {"name": "lint", "status": "completed", "conclusion": "skipped"}], None, None),
+    ("2999-01-01T00:00:00Z", [{"name": "ci", "status": "completed", "conclusion": "success"}], None, "under 24h"),
+    (OLD, [], None, "no check runs"),
+    (OLD, [{"name": "ci", "status": "completed", "conclusion": "failure"}], None, "checks not passed: ci"),
+    (OLD, [{"name": "ci", "status": "in_progress", "conclusion": None}], None, "checks not passed: ci"),
+    (OLD, [{"name": "ci", "status": "completed", "conclusion": "success"}], 150, "more than one page"),
+])
+def test_commit_ready_needs_age_and_passed_checks(date, runs, total, want):
+    got = backend_with(commit_api(date, runs, total)).commit_ready("quirq-ai", "sync", B, 24)
+    assert got is None if want is None else want in got
+
+
+def test_repos_tells_no_roller_from_a_broken_config(tmp_path, monkeypatch, capsys):
+    from qqroll import cli
+    assert cli.main(["repos", "--roller", "qq-pins", "--infra-config", str(tmp_path / "missing")]) == 1
+    monkeypatch.setattr("qqroll.config.load", lambda path: {})
+    monkeypatch.setattr("qqroll.config.rollers", lambda cfg: [])
+    assert cli.main(["repos", "--roller", "qq-pins", "--infra-config", "x"]) == cli.NO_ROLLER == 3

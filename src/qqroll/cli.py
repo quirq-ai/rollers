@@ -153,12 +153,17 @@ def cmd_pins(args) -> int:
     backend = Backend(token=os.environ.get("QQ_READ_TOKEN") or None)
     try:
         r = pins.plan(pins.tracked_files(repo), backend.branch_head, backend.descends,
-                      owners=tuple(args.owner or ["quirq-ai"]))
+                      owners=tuple(args.owner or ["quirq-ai"]),
+                      ready=lambda o, n, c: backend.commit_ready(o, n, c, args.min_age_hours))
     except (OSError, BackendError, pins.PinError) as e:
         print(f"qqroll: {e}", file=sys.stderr)
         return 1
     for s in r.skipped:
         print(f"skipped {s}", file=sys.stderr)
+    for s in r.held:
+        print(f"held {s}", file=sys.stderr)
+    for s in r.waiting:
+        print(f"waiting {s}", file=sys.stderr)
     for c in r.changes:
         print(f"{'rolled' if args.write else 'stale'} {c}")
     if args.write:
@@ -166,7 +171,7 @@ def cmd_pins(args) -> int:
             with open(repo / path, "w", encoding="utf-8", newline="") as f:
                 f.write(new)
     print(f"{len(r.current)} pins current, {len(r.changes)} {'rolled' if args.write else 'stale'},"
-          f" {len(r.skipped)} skipped")
+          f" {len(r.skipped)} skipped, {len(r.held)} held, {len(r.waiting)} waiting")
     return 1 if r.skipped or (r.changes and not args.write) else 0
 
 
@@ -203,8 +208,12 @@ def cmd_pins_rotation(args) -> int:
     return 1 if failed else 0
 
 
+NO_ROLLER = 3  # `qqroll repos`: the roller is not configured, which is not an error
+
+
 def cmd_repos(args) -> int:
-    """The repos the toolchains roller covers, comma-separated: the bot token is scoped to exactly these."""
+    """The repos a roller covers, comma-separated: the bot token is scoped to exactly these.
+    Exit 3 when rollers.toml has no such roller (nothing to roll), 1 when the config cannot be read."""
     from qqroll import rotation
     from qqroll.config import ConfigError, load, rollers
 
@@ -218,7 +227,7 @@ def cmd_repos(args) -> int:
                     for repo in r["repos"]})
     if not repos:
         print(f"qqroll: rollers.toml has no quirq-rollers roller named {name!r}", file=sys.stderr)
-        return 1
+        return NO_ROLLER
     print(",".join(repos))
     return 0
 
@@ -271,6 +280,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--repo", default=".", help="a git checkout (default: .)")
     p.add_argument("--owner", action="append", help="owners whose repos may be followed (default: quirq-ai)")
     p.add_argument("--write", action="store_true", help="edit the files; default: report stale pins, exit 1")
+    p.add_argument("--min-age-hours", type=int, default=24,
+                   help="roll a head only once it is this old and its checks passed (default: 24)")
     p.set_defaults(func=cmd_pins)
 
     p = sub.add_parser("pins-rotation", help="roll every repo the qq-pins roller lists and open roll PRs")
