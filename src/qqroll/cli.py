@@ -141,6 +141,68 @@ def cmd_rotation(args) -> int:
     return 1 if report.failed else 0
 
 
+def cmd_pins(args) -> int:
+    """Roll the qq-roll-marked commit pins of one local checkout (V1-ROL-01): the rotation's edit."""
+    import os
+
+    from qqroll import pins
+    from qqroll.backends import BackendError
+    from qqroll.backends.github import Backend
+
+    repo = Path(args.repo)
+    backend = Backend(token=os.environ.get("QQ_READ_TOKEN") or None)
+    try:
+        r = pins.plan(pins.tracked_files(repo), backend.branch_head, backend.descends,
+                      owners=tuple(args.owner or ["quirq-ai"]))
+    except (OSError, BackendError, pins.PinError) as e:
+        print(f"qqroll: {e}", file=sys.stderr)
+        return 1
+    for s in r.skipped:
+        print(f"skipped {s}", file=sys.stderr)
+    for c in r.changes:
+        print(f"{'rolled' if args.write else 'stale'} {c}")
+    if args.write:
+        for path, (_, new) in r.files.items():
+            with open(repo / path, "w", encoding="utf-8", newline="") as f:
+                f.write(new)
+    print(f"{len(r.current)} pins current, {len(r.changes)} {'rolled' if args.write else 'stale'},"
+          f" {len(r.skipped)} skipped")
+    return 1 if r.skipped or (r.changes and not args.write) else 0
+
+
+def cmd_pins_rotation(args) -> int:
+    """Roll the qq-roll pins of every repo the qq-pins roller lists and open roll PRs (V1-ROL-01)."""
+    import os
+    import tempfile
+
+    from qqroll import backends, dependabot, pins
+    from qqroll.backends import BackendError
+    from qqroll.config import ConfigError, load, rollers
+
+    token = os.environ.get("QQ_ROLLER_TOKEN") or None
+    if args.apply and not token:
+        print("qqroll: --apply needs QQ_ROLLER_TOKEN, the quirq rollers App's token. PRs opened with a "
+              "workflow's GITHUB_TOKEN trigger no workflows, so they would never be gated.", file=sys.stderr)
+        return 1
+    try:
+        cfg = load(args.infra_config)
+        name = args.backend or cfg.get("org", {}).get("org", {}).get("default_backend", "github")
+        backend = backends.load(name, token=token or os.environ.get("QQ_READ_TOKEN") or None,
+                                slugs=dependabot.github_slugs(cfg))
+        with tempfile.TemporaryDirectory(prefix="qqroll-pins-") as work:
+            lines, warnings, _, failed = pins.run(backend, rollers(cfg), workdir=Path(work),
+                                                  rollers_commit=args.rollers_commit, apply=args.apply,
+                                                  auto_merge=args.auto_merge, owners=(backend.org,))
+    except (OSError, ValueError, ConfigError, BackendError) as e:
+        print(f"qqroll: {e}", file=sys.stderr)
+        return 1
+    for line in lines:
+        print(line)
+    for w in warnings:
+        print(_warning(w, actions=os.environ.get("GITHUB_ACTIONS") == "true"), file=sys.stderr)
+    return 1 if failed else 0
+
+
 def cmd_repos(args) -> int:
     """The repos the toolchains roller covers, comma-separated: the bot token is scoped to exactly these."""
     from qqroll import rotation
@@ -151,10 +213,11 @@ def cmd_repos(args) -> int:
     except ConfigError as e:
         print(f"qqroll: {e}", file=sys.stderr)
         return 1
-    repos = sorted({repo for r in rollers(cfg) if r["tool"] == "quirq-rollers" and r["name"] == rotation.ROLLER
+    name = args.roller or rotation.ROLLER
+    repos = sorted({repo for r in rollers(cfg) if r["tool"] == "quirq-rollers" and r["name"] == name
                     for repo in r["repos"]})
     if not repos:
-        print(f"qqroll: rollers.toml has no quirq-rollers roller named {rotation.ROLLER!r}", file=sys.stderr)
+        print(f"qqroll: rollers.toml has no quirq-rollers roller named {name!r}", file=sys.stderr)
         return 1
     print(",".join(repos))
     return 0
@@ -199,9 +262,25 @@ def build_parser() -> argparse.ArgumentParser:
                    help="turn on auto-merge so a roll lands once the gate passes (default: stop at the PR)")
     p.set_defaults(func=cmd_rotation)
 
-    p = sub.add_parser("repos", help="the repos the toolchains roller covers, comma-separated")
+    p = sub.add_parser("repos", help="the repos a quirq-rollers roller covers, comma-separated")
     p.add_argument("--infra-config", required=True, help="path to a quirq-ai/infra-config checkout")
+    p.add_argument("--roller", help="the roller's name in rollers.toml (default: toolchains)")
     p.set_defaults(func=cmd_repos)
+
+    p = sub.add_parser("pins", help="check or roll a checkout's qq-roll commit pins (V1-ROL-01)")
+    p.add_argument("--repo", default=".", help="a git checkout (default: .)")
+    p.add_argument("--owner", action="append", help="owners whose repos may be followed (default: quirq-ai)")
+    p.add_argument("--write", action="store_true", help="edit the files; default: report stale pins, exit 1")
+    p.set_defaults(func=cmd_pins)
+
+    p = sub.add_parser("pins-rotation", help="roll every repo the qq-pins roller lists and open roll PRs")
+    p.add_argument("--infra-config", required=True, help="path to a quirq-ai/infra-config checkout")
+    p.add_argument("--rollers-commit", default="an unrecorded commit", help="this repo's commit, for the PR body")
+    p.add_argument("--backend", help="where repos live (default: infra-config org default_backend)")
+    p.add_argument("--apply", action="store_true", help="open roll PRs; default is a dry run")
+    p.add_argument("--auto-merge", action="store_true",
+                   help="turn on auto-merge so a roll lands once the gate passes (default: stop at the PR)")
+    p.set_defaults(func=cmd_pins_rotation)
     return parser
 
 

@@ -100,6 +100,18 @@ class Backend:
         q = urllib.parse.quote(branch)
         return self._call("GET", f"{self._repo(repo)}/git/ref/heads/{q}")[1]["object"]["sha"]
 
+    def branch_head(self, owner: str, name: str, branch: str) -> str:
+        """The commit `branch` of owner/name points at (a public repo: no token needed)."""
+        r = f"/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(name)}"
+        return self._call("GET", f"{r}/git/ref/heads/{urllib.parse.quote(branch)}")[1]["object"]["sha"]
+
+    def descends(self, owner: str, name: str, old: str, new: str) -> bool:
+        """True when `new` is `old` or a descendant of it, by GitHub's compare of old...new."""
+        r = f"/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(name)}"
+        status = self._call("GET", f"{r}/compare/{urllib.parse.quote(old)}...{urllib.parse.quote(new)}"
+                                   "?per_page=1")[1].get("status")
+        return status in ("ahead", "identical")
+
     def read_file(self, repo: str, path: str, ref: str) -> str | None:
         """The file's text at `ref` (a branch or commit), or None if the repo has no such file."""
         q = urllib.parse.quote(path)
@@ -145,10 +157,13 @@ class Backend:
 
     # --- writing ---------------------------------------------------------------------------------
 
-    def open_roll(self, repo: str, *, base: str, base_sha: str, branch: str, path: str, text: str,
-                  title: str, body: str, auto_merge: bool = False) -> tuple[str, list[str]]:
-        """Commit `text` to `path` on `branch`, on top of `base_sha` (the commit `text` was rolled
-        from), and open or update its PR. Returns the PR URL and any warnings.
+    def open_roll(self, repo: str, *, base: str, base_sha: str, branch: str, path: str | None = None,
+                  text: str | None = None, title: str, body: str, auto_merge: bool = False,
+                  files: dict[str, str] | None = None, modes: dict[str, str] | None = None
+                  ) -> tuple[str, list[str]]:
+        """Commit `text` to `path` (or every path -> text in `files`) on `branch`, on top of
+        `base_sha` (the commit the texts were rolled from), and open or update its PR. Returns the
+        PR URL and any warnings.
 
         The branch belongs to the roller and is force-moved, so a stale roll is replaced rather than
         stacked on. When the branch already holds exactly this roll, nothing is pushed, so the gate is
@@ -157,10 +172,16 @@ class Backend:
         r = self._repo(repo)
         q = urllib.parse.quote(branch)
         warnings: list[str] = []
+        files = dict(files or {})
+        if path is not None:
+            files[path] = text
+        if not files:
+            raise BackendError(f"{repo}: a roll with no files")
         base_tree = self._call("GET", f"{r}/git/commits/{base_sha}")[1]["tree"]["sha"]
         tree = self._call("POST", f"{r}/git/trees", {
             "base_tree": base_tree,
-            "tree": [{"path": path, "mode": "100644", "type": "blob", "content": text}]})[1]["sha"]
+            "tree": [{"path": p, "mode": (modes or {}).get(p, "100644"), "type": "blob", "content": t}
+                     for p, t in sorted(files.items())]})[1]["sha"]
         status, ref = self._call("GET", f"{r}/git/ref/heads/{q}", ok=(200, 404))
         current = ref["object"]["sha"] if status == 200 else None
         unchanged = False
