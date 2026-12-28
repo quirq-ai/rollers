@@ -324,3 +324,31 @@ def test_tools_never_see_the_bot_token(monkeypatch):
     monkeypatch.setenv("GH_TOKEN", "read")
     env = github._tool_env()
     assert "QQ_ROLLER_TOKEN" not in env and env["GH_TOKEN"] == "read" and "PATH" in env
+
+
+def test_open_roll_commits_several_files_with_their_modes():
+    fake = FakeGitHub({})
+    backend = Backend(token="t", request=fake)
+    backend.open_roll("recipes", base="main", base_sha="basesha", branch="qq-roll/toolchains", title="t", body="b",
+                      files={"b.yml": "B", "a.sh": "A"}, modes={"a.sh": "100755"})
+    tree = next(p for m, path, p, _ in fake.calls if path.endswith("/git/trees"))
+    assert tree["tree"] == [{"path": "a.sh", "mode": "100755", "type": "blob", "content": "A"},
+                            {"path": "b.yml", "mode": "100644", "type": "blob", "content": "B"}]
+    with pytest.raises(BackendError, match="no files"):
+        backend.open_roll("recipes", base="main", base_sha="basesha", branch="x", title="t", body="b")
+
+
+def test_branch_head_and_descends_read_any_public_repo():
+    calls = []
+
+    def request(method, url, headers, body):
+        calls.append(url)
+        if "/compare/" in url:
+            return 200, json.dumps({"status": "behind" if "old2" in url else "ahead"}).encode()
+        return 200, json.dumps({"object": {"sha": "headsha"}}).encode()
+    b = Backend(request=request)
+    assert b.branch_head("quirq-ai", "sync", "main") == "headsha"
+    assert b.descends("quirq-ai", "sync", "old", "new") is True
+    assert b.descends("quirq-ai", "sync", "old2", "new") is False
+    assert calls[0] == "https://api.github.com/repos/quirq-ai/sync/git/ref/heads/main"
+    assert calls[1] == "https://api.github.com/repos/quirq-ai/sync/compare/old...new?per_page=1"

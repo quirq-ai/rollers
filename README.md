@@ -14,6 +14,7 @@ Chromium's commits; here they do the same job for every repo quirq infra builds.
 |---|---|---|
 | Toolchain pins (V0-ROL-01) | `[toolchains.*]` pins in each repo's `infra/repo.toml` | Reads the digests `quirq-ai/toolchains` promoted and edits the manifest only through `sync` (`qqsync`) |
 | Lockfiles (V0-ROL-02) | Python requirements, `pnpm-lock.yaml` | Dependabot, configured from `rollers.toml` in `quirq-ai/infra-config` |
+| Commit pins (V1-ROL-01) | qq repos pinned by commit outside workflows: `git+https://…@<sha>` requirements, config files | Lines marked `# qq-roll: OWNER/REPO@BRANCH` move to that branch's head once it is a day old and its checks passed, forward only; workflow pins are held |
 
 Which repos get which roller, and how often, is config: `config/rollers.toml` in
 `quirq-ai/infra-config`, read with `qqcfg.load`.
@@ -136,6 +137,56 @@ installed before the bot token is minted, and the checkout keeps no credentials.
 to exactly the repos the toolchains roller covers (`qqroll repos`). With `QQ_ROLLER_TOKEN` set,
 `qqroll` refuses `--toolchains` and takes only `--promoted-json`, so qqtc never runs beside the token, and oras and gh run without it.
 
+## Commit pins: `qqroll pins` and `qqroll pins-rotation` (V1-ROL-01)
+
+qq repos use each other by pinned commit (recipes pins sync, infra-config and the products it tests;
+qq pins sync and recipes; and so on). A pin opts in to rolling with a marker in a comment on its own
+line:
+
+```
+qqsync @ git+https://github.com/quirq-ai/sync@<40-hex commit>  # qq-roll: quirq-ai/sync@main
+```
+
+- The line must hold exactly one 40-hex commit before the marker, and the marker must sit in a
+  comment. Anything else on a marked line is an error that names the file and line.
+- A pin moves to the head of the branch the marker names, and only forward: GitHub's compare must
+  say the head is ahead of (or the same as) the pinned commit, so a rewound or force-pushed branch
+  is never rolled back into a pin. Each upstream branch is read once, so every pin of it moves to
+  the same commit. Only the org's own repos are followed.
+- A head is rolled only once it is ready: committed at least 24 hours ago (`--min-age-hours`),
+  with check runs on it that all completed and passed. Until then the pin waits and says why; a
+  waiting pin is not a failure. A bad or hijacked push has a day to be noticed before it is
+  proposed anywhere.
+- Never rolled: `infra/repo.toml` and any pin that follows quirq-ai/qq (`[qq]` and the manifest
+  move by hand only; a marker there is skipped as an error), and Markdown and test files (`*.md`,
+  `tests/`, `test_*`), which show markers as examples and are not scanned.
+- Held: pins in `.github/workflows/`. Writing a workflow file needs the App's `workflows: write`
+  permission, which the token does not have. TODO(suraj): to roll them, the quirq rollers App
+  needs the "Workflows: write" repository permission, `roll-pins.yml` must mint the token with
+  `permission-workflows: write`, and the token-scope check must allow it. That lets the roller
+  rewrite CI in every listed repo, so it is your decision. Until then a held pin is reported and a
+  person moves it.
+- Files are edited as text: every byte but the commit stays, line endings included, and the file
+  mode is kept.
+- A bad marked line is reported and skipped without hiding the good pins in the same file. A
+  skipped pin makes the command exit 1, as with the toolchain roller.
+- One repo's failure, a refused write included, never stops the rotation for the others.
+
+```sh
+qqroll pins --repo .            # report stale pins (exit 1 if any)
+qqroll pins --repo . --write    # roll them in place
+qqroll pins-rotation --infra-config ../infra-config            # dry run over rollers.toml's qq-pins repos
+QQ_ROLLER_TOKEN=... qqroll pins-rotation --infra-config ../infra-config --apply
+```
+
+`pins-rotation` reads the `quirq-rollers` roller named `qq-pins` in `rollers.toml`, fetches each
+listed repo's default branch anonymously (a shallow git fetch; none of its code runs, and git never
+sees a token), and opens or refreshes one PR on `qq-roll/pins` with every rolled file.
+`.github/workflows/roll-pins.yml` runs it weekly (Monday 06:41 UTC, after the toolchain roller) and
+by hand, with the same quirq rollers App and token-scope check as `roll-toolchains.yml`. Without
+the App's secrets it is a dry run, and without a `qq-pins` roller in the pinned infra-config it
+does nothing (`qqroll repos` exits 3); an infra-config it cannot read fails the run.
+
 ## Develop
 
 ```sh
@@ -150,6 +201,7 @@ QQ_TOOLCHAINS=../toolchains QQ_SYNC=../sync python -m pytest -q
 | Item | What | PR | State |
 |---|---|---|---|
 | V0-ROL-02 | Lockfile updates (Dependabot config from `rollers.toml`) | #2; delivery xo-space#213 and #219, innernet#38 | merged here, in xo-space and in innernet, with the lockfile tree check (ROL-R6); auto-land stays off: the land check needs a gate no workflow can fake (a required workflow pinned by sha, or a check bound to a non-Actions app), and required workflows need org rulesets, which quirq-ai's GitHub Free plan does not offer, so only a non-Actions check app could provide it there; it also needs the `dependabot/**` branch rule (C-2), which gate's settings leave off for both repos (`dependabot_branches = false`) |
+| V1-ROL-01 | Weekly rolls for every pin | this PR | commit-pin roller built (`qqroll pins`, `roll-pins.yml`); next: a `qq-pins` roller in infra-config `rollers.toml` and markers on each repo's pins. Rolls open PRs only once the quirq rollers App exists, and land unattended only once auto-merge is turned on (both suraj's); the 4 unattended weeks start then |
 | V0-ROL-01 | Toolchain pin roller | #3 | merged; xo-space and innernet now have manifests with pins; done-when waits on toolchains enforcing promotion review (gate #25's `promotion-gate`, merged in gate but not applied yet; auto-merge held off until then) |
 
 Plan and every v0 item: `quirq-ai/infra-config`, `docs/plan.md` and `docs/v0.md`.

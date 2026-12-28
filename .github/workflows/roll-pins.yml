@@ -1,0 +1,111 @@
+# V1-ROL-01: the commit-pin roller rotation. In every repo rollers.toml's `qq-pins` roller lists, it
+# moves each commit pin marked `# qq-roll: OWNER/REPO@BRANCH` to that branch's head, forward only (the
+# new commit must descend from the pinned one), and opens or refreshes one PR on `qq-roll/pins`.
+# Roll PRs go through each repo's gate. Repos are read with anonymous shallow git fetches; none of
+# their code runs here.
+#
+# Roll PRs need the quirq rollers App, as roll-toolchains.yml explains: until its secrets exist this
+# is a dry run that prints the rolls it would open. Auto-merge stays off (no --auto-merge) until each
+# repo's gate is one no workflow can fake. TODO(suraj): turn it on with the toolchain roller's.
+name: roll-pins
+on:
+  schedule:
+    - cron: "41 6 * * 1"   # weekly, after roll-toolchains; rollers.toml cadence for the qq-pins roller
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Mint the bot token and check its scope, but open no PRs"
+        type: boolean
+        default: true
+permissions:
+  contents: read
+concurrency:
+  group: roll-pins
+  cancel-in-progress: false
+jobs:
+  roll:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      HAS_BOT: ${{ secrets.QQ_ROLLERS_APP_CLIENT_ID != '' }}   # secrets are not readable in a step's `if`
+    steps:
+      # Everything this job runs is pinned (actions by sha, Python packages by hash or commit) and
+      # installed before the bot token exists; no credentials are left in the checkout.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+      - name: install qqroll and its pinned dependencies
+        run: |
+          python -m pip install --quiet --require-hashes --no-deps -r requirements/roll.lock
+          python -m pip install --quiet --no-deps --no-build-isolation -r requirements/qqsync.txt
+          python -m pip install --quiet --no-deps --no-build-isolation .
+          python -m pip check
+      - name: check out infra-config at the pinned commit
+        id: src
+        run: |
+          git init -q .qq/infra-config
+          git -C .qq/infra-config fetch -q --depth 1 https://github.com/quirq-ai/infra-config "$(cat infra-config.commit)"
+          git -C .qq/infra-config checkout -q FETCH_HEAD
+          # Exit 3: no qq-pins roller configured yet, so nothing to roll. Any other failure (a
+          # checkout or config that cannot be read) is an error, never a quiet "nothing to roll".
+          rc=0
+          repos=$(qqroll repos --roller qq-pins --infra-config .qq/infra-config) || rc=$?
+          if [ "$rc" -eq 3 ]; then
+            echo "::warning::rollers.toml at the pinned infra-config has no qq-pins roller yet; nothing to roll"
+            echo "repos=" >> "$GITHUB_OUTPUT"
+            exit 0
+          elif [ "$rc" -ne 0 ]; then
+            echo "::error::qqroll repos failed (exit $rc); the infra-config checkout or its config is broken"
+            exit "$rc"
+          fi
+          # An empty or odd list would scope the bot token to every repo the App can reach, so check it.
+          [[ "$repos" =~ ^[a-z0-9][a-z0-9._-]*(,[a-z0-9][a-z0-9._-]*)*$ ]] || { echo "::error::bad repos list from qqroll repos"; exit 1; }
+          echo "repos=$repos" >> "$GITHUB_OUTPUT"
+      - name: bot token
+        id: bot
+        if: env.HAS_BOT == 'true' && steps.src.outputs.repos != ''
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ secrets.QQ_ROLLERS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.QQ_ROLLERS_APP_PRIVATE_KEY }}
+          owner: quirq-ai
+          repositories: ${{ steps.src.outputs.repos }}   # exactly the repos rollers.toml's qq-pins roller covers
+          permission-contents: write
+          permission-pull-requests: write
+      - name: check the bot token's scope
+        if: steps.bot.outputs.token != ''
+        env:
+          QQ_ROLLER_TOKEN: ${{ steps.bot.outputs.token }}
+          WANT: ${{ steps.src.outputs.repos }}
+        run: |
+          python -I - <<'EOF'
+          import json, os, sys, urllib.request
+          got, url = set(), "https://api.github.com/installation/repositories?per_page=100"
+          while url:
+              req = urllib.request.Request(url, headers={"Authorization": "Bearer " + os.environ["QQ_ROLLER_TOKEN"],
+                                                         "Accept": "application/vnd.github+json"})
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  got |= {r["full_name"].lower() for r in json.load(resp)["repositories"]}
+                  links = [l.split(";")[0].strip(" <>") for l in resp.headers.get("Link", "").split(",") if 'rel="next"' in l]
+              url = links[0] if links else None
+          want = {"quirq-ai/" + r.lower() for r in os.environ["WANT"].split(",")}
+          print("bot token reaches:", ", ".join(sorted(got)))
+          if got != want:
+              print(f"::error::bot token reaches {sorted(got)}, expected {sorted(want)}")
+              sys.exit(1)
+          EOF
+      - name: roll
+        if: steps.src.outputs.repos != ''
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}   # empty on schedule
+          QQ_ROLLER_TOKEN: ${{ steps.bot.outputs.token }}
+          QQ_READ_TOKEN: ${{ github.token }}   # dry runs read public repos without the shared IP rate limit
+        run: |
+          apply=
+          if [ "$DRY_RUN" = "true" ]; then echo "dry run requested; opening no PRs"
+          elif [ -n "$QQ_ROLLER_TOKEN" ]; then apply=--apply
+          else echo "::warning::no quirq rollers App token (QQ_ROLLERS_APP_CLIENT_ID); dry run only"; fi
+          qqroll pins-rotation --infra-config .qq/infra-config --rollers-commit "quirq-ai/rollers@$GITHUB_SHA" $apply
